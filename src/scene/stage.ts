@@ -73,7 +73,7 @@ export class Stage {
     this.scene = this.bench;
 
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
-    this.controls.enableDamping = true; this.controls.dampingFactor = 0.08;
+    this.controls.enableDamping = true; this.controls.dampingFactor = 0.14;
     this.controls.maxPolarAngle = Math.PI * 0.49;
     this.controls.screenSpacePanning = true;
     // scrolling in eases the orbit centre onto whatever is under the cursor, so you can dive
@@ -92,7 +92,9 @@ export class Stage {
       this.controls.target.add(shift); this.camera.position.add(shift);
       this.wake();
     }, { capture: true, passive: true });
-    this.controls.rotateSpeed = 0.75;
+    this.controls.rotateSpeed = 0.55;
+    this.controls.panSpeed = 0.9;
+    this.controls.keys = { LEFT: '', UP: '', RIGHT: '', BOTTOM: '' };
     this.controls.addEventListener('change', () => this.wake());
     this.setLimits('bench');
     this.jump(POSES.bench);

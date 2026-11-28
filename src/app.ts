@@ -26,6 +26,8 @@ export class App {
   private dirty = true;
   private ray = new THREE.Raycaster();
   private pointer: { x: number; y: number } | null = null;
+  /** dragging the beam card along its rail */
+  private dragging = false;
 
   constructor() {
     this.stage.bench.add(this.bench.root);
@@ -44,7 +46,7 @@ export class App {
     });
 
     document.querySelectorAll<HTMLElement>('.tabs button').forEach((b) => b.addEventListener('click', () => this.setTab(b.dataset.tab as Tab)));
-    document.querySelectorAll<HTMLElement>('[data-zoom]').forEach((b) => b.addEventListener('click', () => this.setZoom(b.dataset.zoom as Zoom)));
+    document.querySelectorAll<HTMLElement>('.seg-zoom [data-zoom]').forEach((b) => b.addEventListener('click', () => this.setZoom(b.dataset.zoom as Zoom)));
     $('btn-explode').addEventListener('click', () => this.st.set((s) => { s.explode = !s.explode; }, 'ui'));
     $('btn-labels').addEventListener('click', () => this.st.set((s) => { s.labels = !s.labels; }, 'ui'));
     $('btn-reset').addEventListener('click', () => this.stage.fly(this.st.s.zoom === 'cavity' && this.st.s.tab === 'structure' ? POSES.layers : POSES[this.st.s.zoom], 1.0));
@@ -57,6 +59,7 @@ export class App {
     // labels follow the cursor unless "Labels" is on
     this.stage.renderer.domElement.addEventListener('pointermove', (e) => { this.pointer = { x: e.clientX, y: e.clientY }; this.stage.wake(0.3); });
     this.stage.renderer.domElement.addEventListener('pointerleave', () => { this.pointer = null; this.stage.wake(0.3); });
+    this.bindViewing();
     window.addEventListener('keydown', (e) => {
       if ((e.target as HTMLElement).tagName === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
       if (e.key === '1') this.setTab('structure'); else if (e.key === '2') this.setTab('lasing'); else if (e.key === '3') this.setTab('char');
@@ -113,10 +116,90 @@ export class App {
   setZoom(z: Zoom, animate = true) {
     this.st.s.zoom = z;
     document.body.dataset.zoom = z;
-    document.querySelectorAll<HTMLElement>('[data-zoom]').forEach((b) => b.classList.toggle('on', b.dataset.zoom === z));
+    document.querySelectorAll<HTMLElement>('.seg-zoom [data-zoom]').forEach((b) => b.classList.toggle('on', b.dataset.zoom === z));
     this.bench.explodeTarget = z === 'chip' || this.st.s.explode ? 1 : 0;
     this.stage.setZoom(z, animate, z === 'cavity' && this.st.s.tab === 'structure' ? POSES.layers : POSES[z]);
     this.dirty = true;
+  }
+
+  /**
+   * Viewing: drag the beam card along its rail, double-click any part to centre on it,
+   * arrow keys / WASD to pan, Shift-drag or right-drag to pan with the mouse.
+   */
+  private bindViewing() {
+    const el = this.stage.renderer.domElement, ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+    const setRay = (e: { clientX: number; clientY: number }) => {
+      const r = el.getBoundingClientRect();
+      ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+      ray.setFromCamera(ndc, this.stage.camera);
+    };
+    const onCard = (e: PointerEvent) => {
+      if (this.stage.scene !== this.stage.bench) return false;
+      setRay(e);
+      return ray.intersectObject(this.bench.cardGroup, true).length > 0;
+    };
+    // closest point on the beam axis (y = 9, z = 0) to the mouse ray gives the card position
+    const axisX = () => {
+      const o = ray.ray.origin, d = ray.ray.direction;
+      const u = new THREE.Vector3(1, 0, 0), w0 = o.clone().sub(new THREE.Vector3(0, 9, 0));
+      const a = d.dot(d), b = d.dot(u), c = 1, dd = d.dot(w0), e2 = u.dot(w0);
+      const den = a * c - b * b;
+      return den > 1e-9 ? (a * e2 - b * dd) / den : this.bench.cardX;
+    };
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || e.shiftKey || !onCard(e)) return;
+      this.dragging = true; this.stage.controls.enabled = false; try { el.setPointerCapture(e.pointerId); } catch { /* synthetic pointer */ }
+      el.style.cursor = 'grabbing';
+      e.stopImmediatePropagation();
+    }, { capture: true });
+    el.addEventListener('pointermove', (e) => {
+      if (this.dragging) {
+        setRay(e);
+        this.bench.cardX = THREE.MathUtils.clamp(axisX(), 20, 160);
+        this.dirty = true; this.stage.wake(0.5);
+        return;
+      }
+      if (this.stage.scene === this.stage.bench) el.style.cursor = onCard(e) ? 'grab' : '';
+    });
+    const end = () => { if (!this.dragging) return; this.dragging = false; this.stage.controls.enabled = true; el.style.cursor = ''; };
+    el.addEventListener('pointerup', end); el.addEventListener('pointercancel', end);
+
+    // double-click a part: fly to it and orbit around it
+    el.addEventListener('dblclick', (e) => {
+      setRay(e);
+      const root = this.stage.scene === this.stage.bench ? this.bench.root : this.cavity.root;
+      const hit = ray.intersectObject(root, true).find((h) => (h.object as THREE.Mesh).isMesh && (h.object as THREE.Mesh).visible && !((h.object as THREE.Mesh).material as THREE.Material).transparent);
+      if (!hit) return;
+      const cam = this.stage.camera, tgt = this.stage.controls.target;
+      const d = cam.position.distanceTo(tgt), nd = THREE.MathUtils.clamp(d * 0.45, this.stage.controls.minDistance * 1.2, 80);
+      const dir = cam.position.clone().sub(tgt).normalize();
+      this.stage.fly({ target: hit.point.clone(), pos: hit.point.clone().addScaledVector(dir, nd) });
+    });
+
+    // keyboard panning: arrows or WASD move the view across the bench (Q/E-free: E is Explode)
+    const held = new Set<string>();
+    window.addEventListener('keydown', (e) => {
+      if ((e.target as HTMLElement).tagName === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
+      const k = e.key.toLowerCase();
+      if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'w', 'a', 's', 'd'].includes(k)) { held.add(k); e.preventDefault(); this.stage.wake(0.5); }
+    });
+    window.addEventListener('keyup', (e) => held.delete(e.key.toLowerCase()));
+    window.addEventListener('blur', () => held.clear());
+    this.stage.onTick((dt) => {
+      if (!held.size) return false;
+      const cam = this.stage.camera, tgt = this.stage.controls.target;
+      const d = cam.position.distanceTo(tgt);
+      const fwd = tgt.clone().sub(cam.position).setY(0).normalize(), right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0));
+      const mv = new THREE.Vector3();
+      if (held.has('w') || held.has('arrowup')) mv.add(fwd);
+      if (held.has('s') || held.has('arrowdown')) mv.sub(fwd);
+      if (held.has('d') || held.has('arrowright')) mv.add(right);
+      if (held.has('a') || held.has('arrowleft')) mv.sub(right);
+      if (mv.lengthSq() === 0) return false;
+      mv.normalize().multiplyScalar(d * 0.7 * dt);
+      tgt.add(mv); cam.position.add(mv);
+      return true;
+    });
   }
 
   /** the label whose anchor is closest to the cursor, within 90 px */
@@ -175,6 +258,7 @@ export class App {
     const led = live.I > 0 ? Math.min(1, nRatio) * 0.6 : 0;
     if (this.bench.update({ power: live.P, ledGlow: led, color: dev.colour, ir, divFast: dev.divFast, divSlow: dev.divSlow, lensIn: st.s.lensIn, defocus: st.s.defocus, lambda: dev.lambda }, dt)) busy = true;
     this.bench.explodeTarget = st.s.zoom === 'chip' || st.s.explode ? 1 : 0;
+    this.bench.mountTarget = this.bench.explodeTarget;
     this.cavity.explodeTarget = st.s.explode && st.s.zoom === 'cavity' ? 1 : 0;
     const lossPass = 1 - Math.exp(-dev.alphaI * dev.L);
     this.cavity.highlight = st.s.tab === 'structure' ? st.s.layer : null;
@@ -182,11 +266,12 @@ export class App {
     if (st.s.zoom === 'cavity' && live.I > 0) busy = true;
 
     // zoom state follows the camera: scroll close to the can and the lid lifts, the Chip button lights
-    if (this.stage.scene === this.stage.bench && !this.stage.flying) {
+    // (only on the bench: during the fade into the cavity the old scene is still drawn, so trust stage.zoom)
+    if (this.stage.zoom !== 'cavity' && this.stage.scene === this.stage.bench && !this.stage.flying && !this.dragging) {
       const cam = this.stage.camera, tgt = this.stage.controls.target;
       const near = cam.position.distanceTo(tgt) < 18 && tgt.distanceTo(CAN) < 14;
       const z: Zoom = near ? 'chip' : 'bench';
-      if (z !== st.s.zoom) { st.s.zoom = z; document.body.dataset.zoom = z; document.querySelectorAll<HTMLElement>('[data-zoom]').forEach((b) => b.classList.toggle('on', b.dataset.zoom === z)); }
+      if (z !== st.s.zoom) { st.s.zoom = z; document.body.dataset.zoom = z; document.querySelectorAll<HTMLElement>('.seg-zoom [data-zoom]').forEach((b) => b.classList.toggle('on', b.dataset.zoom === z)); }
     }
     // labels: all of them with "Labels" on; otherwise only the one nearest the cursor
     const lab = st.s.labels;

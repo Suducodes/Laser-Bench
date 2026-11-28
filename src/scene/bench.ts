@@ -50,7 +50,6 @@ function cardTexture(): THREE.Texture {
     g.beginPath(); g.arc(cx, cy, 1.5 * k, 0, Math.PI * 2); g.stroke();
     g.fillStyle = 'rgba(30,40,50,.75)'; g.font = `500 ${1.6 * k}px ${MONO}`;
     g.fillText('BEAM CARD · 1 mm GRID', 1.2 * k, 2.4 * k);
-    g.textAlign = 'right'; g.fillText(`z = ${CARD_X - EMIT_X} mm`, W - 1.2 * k, H - 1.2 * k);
   });
 }
 
@@ -76,6 +75,15 @@ export class Bench {
   private spot: THREE.Mesh; private spotMat: THREE.ShaderMaterial;
   private facetGlow: THREE.Mesh; private windowGlow: THREE.Mesh;
   private explodeT = 0; explodeTarget = 0;
+  /** the mount opens on Explode (and when you zoom in to the chip) */
+  private mountT = 0; mountTarget = 0;
+  mountTop = new THREE.Group();
+  tec = new THREE.Group();
+  tecLabel!: CSS2DObject;
+  /** card distance along the rail (x of its face), mm: drag it */
+  cardX = CARD_X;
+  cardGroup = new THREE.Group();
+  cardLabel!: CSS2DObject;
   private lensT = 1;
   irTag: CSS2DObject;
   /** where the spot is, for readouts: 1/e² half-widths on the card, mm */
@@ -95,24 +103,67 @@ export class Bench {
   }
 
   private buildMount() {
-    const blk = new THREE.Mesh(new THREE.BoxGeometry(14, 18, 18), [M.anod, M.anod, M.anod, M.anod, new THREE.MeshStandardMaterial({ color: '#1d2329', map: blockTexture(), roughness: 0.5, metalness: 0.6 }), M.anod]);
-    blk.position.set(-19, 9 + 0.0, 0); blk.position.y = 9 + 2; this.root.add(blk);
-    const foot = new THREE.Mesh(new THREE.BoxGeometry(24, 2, 30), M.anod); foot.position.set(-19, 1, 0); this.root.add(foot);
-    for (const z of [-12, 12]) for (const x of [-28, -10]) {
-      const s = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 1.0, 24), M.steel); s.position.set(x, 2.5, z); this.root.add(s);
+    // the can sits in a channel bored through the mount; a lid half closes over it.
+    // Underneath, a Peltier cooler (TEC) holds the temperature a thermistor reads.
+    const X0 = -26, X1 = -9.5, L = X1 - X0, XC = (X0 + X1) / 2;
+    const face = new THREE.MeshStandardMaterial({ color: '#1d2329', map: blockTexture(), roughness: 0.5, metalness: 0.6 });
+    const groove = new THREE.MeshStandardMaterial({ color: '#0c0f12', roughness: 0.7, metalness: 0.3, side: THREE.DoubleSide });
+    // lower half: floor and two walls, open over the bore (y 5.4 to the axis)
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(L, 0.8, 18), M.anod); floor.position.set(XC, 5.8, 0); this.root.add(floor);
+    for (const sgn of [-1, 1]) {
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(L, AXIS_Y - 6.2, 5.8), sgn > 0 ? [M.anod, M.anod, M.anod, M.anod, face, M.anod] : M.anod);
+      wall.position.set(XC, (6.2 + AXIS_Y) / 2, sgn * 6.1); this.root.add(wall);
+    }
+    const half = new THREE.Mesh(new THREE.CylinderGeometry(3.15, 3.15, L, 40, 1, true, Math.PI / 2, Math.PI), groove);
+    half.rotation.z = Math.PI / 2; half.position.set(XC, AXIS_Y, 0); this.root.add(half);
+    // lid half with its own groove: lifts off on Explode
+    const lid = new THREE.Mesh(new THREE.BoxGeometry(L, 20 - AXIS_Y, 18), M.anod); lid.position.y = (20 - AXIS_Y) / 2;
+    const lidGroove = new THREE.Mesh(new THREE.CylinderGeometry(3.15, 3.15, L + 0.02, 40, 1, true, -Math.PI / 2, Math.PI), groove);
+    lidGroove.rotation.z = Math.PI / 2; lidGroove.position.y = 0.002;
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(3.4, 0.35, 12, 48), M.alu); ring.rotation.y = Math.PI / 2; ring.position.set(L / 2 + 0.05, 0, 0);
+    this.mountTop.add(lid, lidGroove, ring);
+    for (const z of [-6, 6]) for (const x of [-L / 2 + 3, L / 2 - 3]) {
+      const sc = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 1.1, 0.6, 20), M.steel); sc.position.set(x, 20 - AXIS_Y + 0.3, z); this.mountTop.add(sc);
+      const hx = new THREE.Mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.62, 6), M.black); hx.position.copy(sc.position).setY(sc.position.y + 0.01); this.mountTop.add(hx);
+    }
+    this.mountTop.position.set(XC, AXIS_Y, 0);
+    this.root.add(this.mountTop);
+    // thermistor in a pocket beside the can: a glass bead on two wires
+    const bead = new THREE.Mesh(new THREE.SphereGeometry(0.55, 16, 12), new THREE.MeshStandardMaterial({ color: '#1b1b1b', roughness: 0.15, metalness: 0.2 }));
+    bead.position.set(-17, AXIS_Y - 0.2, 3.9); this.root.add(bead);
+    for (const dz of [-0.2, 0.2]) {
+      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 9, 6), M.steel); w.rotation.z = Math.PI / 2; w.position.set(-21.5, AXIS_Y - 0.2, 3.9 + dz); this.root.add(w);
+    }
+    // Peltier cooler under the mount: two ceramic plates with a grid of pellets
+    const plate = (y: number) => { const m = new THREE.Mesh(new THREE.BoxGeometry(15, 0.7, 15), M.aln); m.position.y = y; this.tec.add(m); };
+    plate(0.35); plate(3.05);
+    const pellet = new THREE.BoxGeometry(1.1, 2.0, 1.1);
+    const pn = [new THREE.MeshStandardMaterial({ color: '#4a4f57', roughness: 0.4, metalness: 0.6 }), new THREE.MeshStandardMaterial({ color: '#6b6f77', roughness: 0.4, metalness: 0.6 })];
+    for (let i = 0; i < 7; i++) for (let j = 0; j < 7; j++) {
+      const m = new THREE.Mesh(pellet, pn[(i + j) % 2]); m.position.set(-5.4 + i * 1.8, 1.7, -5.4 + j * 1.8); this.tec.add(m);
+    }
+    for (const [dz, mat] of [[6.5, M.red], [5.6, M.wireBlk]] as [number, THREE.Material][]) {
+      const w = new THREE.Mesh(new THREE.CylinderGeometry(0.35, 0.35, 10, 8), mat); w.rotation.z = Math.PI / 2; w.position.set(-12, 1.0, dz); this.tec.add(w);
+    }
+    this.tec.position.set(XC, 2, 0);
+    this.root.add(this.tec);
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(24, 2, 30), M.anod); foot.position.set(XC - 1, 1, 0); this.root.add(foot);
+    for (const z of [-12, 12]) for (const x of [XC - 10, XC + 8]) {
+      const sc = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 1.0, 24), M.steel); sc.position.set(x, 2.5, z); this.root.add(sc);
       const slot = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.25, 0.35), M.black); slot.position.set(x, 3.0, z); this.root.add(slot);
     }
-    // bore ring where the can sits
-    const ring = new THREE.Mesh(new THREE.TorusGeometry(3.4, 0.35, 12, 48), M.alu); ring.rotation.y = Math.PI / 2; ring.position.set(-11.95, AXIS_Y, 0); this.root.add(ring);
-    // leads out the back with two wires
+    // the can's leads run back through the channel and out of the mount, then two wires
     for (const [y, z, m] of [[AXIS_Y + 1.27, 0, M.red], [AXIS_Y - 1.0, 1.1, M.wireBlk], [AXIS_Y - 1.0, -1.1, M.wireBlk]] as [number, number, THREE.Material][]) {
-      const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.225, 0.225, 8, 12), M.gold); pin.rotation.z = Math.PI / 2; pin.position.set(-30, y, z); this.root.add(pin);
+      const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.225, 0.225, 24, 12), M.gold); pin.rotation.z = Math.PI / 2; pin.position.set(-24, y, z); this.root.add(pin);
       if (m !== M.wireBlk || z > 0) {
-        const curve = new THREE.CubicBezierCurve3(new THREE.Vector3(-34, y, z), new THREE.Vector3(-44, y, z), new THREE.Vector3(-50, 2, z * 6 + (m === M.red ? -8 : 8)), new THREE.Vector3(-70, 0.9, z * 10 + (m === M.red ? -14 : 14)));
+        const curve = new THREE.CubicBezierCurve3(new THREE.Vector3(-36, y, z), new THREE.Vector3(-44, y, z), new THREE.Vector3(-50, 2, z * 6 + (m === M.red ? -8 : 8)), new THREE.Vector3(-70, 0.9, z * 10 + (m === M.red ? -14 : 14)));
         this.root.add(new THREE.Mesh(new THREE.TubeGeometry(curve, 48, 0.9, 12, false), m));
       }
     }
-    { const m = lbl('Heat-sink mount', 'anodised aluminium · draws heat away'); m.center.set(1, 1); this.labels.push(this.addLabel(m, new THREE.Vector3(-27, 22, -6))); }
+    { const m = lbl('Heat-sink mount', 'opens on Explode: the can sits in a bored channel'); m.center.set(1, 1); this.labels.push(this.addLabel(m, new THREE.Vector3(-27, 22, -6))); }
+    { const t = lbl('Peltier cooler (TEC)', 'pumps heat out of the mount'); t.center.set(1, 0); this.tecLabel = t; this.labels.push(this.addLabel(t, new THREE.Vector3(XC - 7, 3, 7.5))); }
+    { const t = lbl('Thermistor', 'measures the mount temperature'); this.labels.push(this.addLabel(t, new THREE.Vector3(-17, AXIS_Y + 0.6, 4.2))); }
+    { const t = lbl('Leads', 'anode, cathode, photodiode'); this.labels.push(this.addLabel(t, new THREE.Vector3(-22, AXIS_Y + 1.6, 0))); }
   }
 
   private buildCan() {
@@ -186,7 +237,7 @@ export class Bench {
 
   private buildCard() {
     // card 34 (z) × 30 (y) mm standing in a clamp; its centre is 7 mm above the beam axis
-    const g = new THREE.Group();
+    const g = this.cardGroup;
     const CY = 7;
     const faces = Array.from({ length: 6 }, () => M.paper);
     faces[1] = new THREE.MeshStandardMaterial({ map: cardTexture(), roughness: 0.9 }); // −x face, toward the laser
@@ -201,7 +252,7 @@ export class Bench {
     g.add(this.spot);
     g.position.set(CARD_X, AXIS_Y, 0);
     this.root.add(g);
-    { const c = lbl('Beam card', '1 mm grid · catches the spot'); c.center.set(1, 1); this.labels.push(this.addLabel(c, new THREE.Vector3(CARD_X - 1, AXIS_Y + CY + 15, 17))); }
+    { const c = lbl('Beam card', 'drag it along the rail'); c.center.set(1, 1); this.cardLabel = c; this.labels.push(this.addLabel(c, new THREE.Vector3(CARD_X - 1, AXIS_Y + CY + 15, 17))); }
   }
 
   private addLabel(o: CSS2DObject, p: THREE.Vector3) { o.position.copy(p); this.root.add(o); return o; }
@@ -219,6 +270,19 @@ export class Bench {
     let busy = false;
     const e = this.explodeT, et = this.explodeTarget;
     if (Math.abs(e - et) > 1e-3) { this.explodeT += (et - e) * Math.min(1, dt * 5); busy = true; }
+    const mt = this.mountTarget;
+    if (Math.abs(this.mountT - mt) > 1e-3) { this.mountT += (mt - this.mountT) * Math.min(1, dt * 4); busy = true; }
+    const mk = this.mountT;
+    this.mountTop.position.set(-17.75 - 3 * mk, AXIS_Y + 15 * mk, -4 * mk);
+    this.mountTop.rotation.x = -0.35 * mk;
+    this.tec.position.z = 16 * mk;
+    this.tecLabel.position.z = 7.5 + 16 * mk;
+    const X = this.cardX;
+    this.cardGroup.position.x = X;
+    this.cardLabel.position.x = X - 1;
+    this.irTag.position.x = X;
+    const cs = this.cardLabel.element.querySelector('.lbl-s') as HTMLElement | null;
+    if (cs) cs.textContent = `${(X - EMIT_X).toFixed(0)} mm from the facet · drag along the rail`;
     const k = this.explodeT;
     this.cap.position.set(-11.0 + 7 * k, AXIS_Y + 5 * k, 0);
     this.cap.rotation.z = 0.35 * k;
@@ -236,18 +300,18 @@ export class Bench {
     const I = v.power > 0 ? Math.min(1.4, 0.18 + 0.32 * Math.log10(1 + v.power * 1e4)) : 0;
     const led = v.ledGlow;
     const hy = Math.tan(v.divFast / 2), hz = Math.tan(v.divSlow / 2);
-    const lensX = EMIT_X + LENS_F + v.defocus, z = CARD_X - lensX;
+    const lensX = EMIT_X + LENS_F + v.defocus, z = X - lensX;
     const capOpen = this.explodeT > 0.5;
     const x0 = capOpen ? EMIT_X : WINDOW_X, d0 = x0 - EMIT_X;
     if (this.lensT > 0.5) {
       const dl = lensX - EMIT_X, ry = dl * hy, rz = dl * hz;
       this.beamA.set(x0, lensX, [d0 * hy + 0.004, d0 * hz + 0.004], [ry, rz], I * 1.1 + led * 0.3);
       const cy = this.afterLens(ry, z, v.defocus, v.lambda), cz = this.afterLens(rz, z, v.defocus, v.lambda);
-      this.beamB.set(lensX, CARD_X, [ry, rz], [cy, cz], I * 0.9);
+      this.beamB.set(lensX, X, [ry, rz], [cy, cz], I * 0.9);
       this.spotSize = [cy, cz];
     } else {
-      const L = CARD_X - EMIT_X;
-      this.beamA.set(x0, CARD_X, [d0 * hy + 0.004, d0 * hz + 0.004], [L * hy, L * hz], I * 0.7 + led * 0.2);
+      const L = X - EMIT_X;
+      this.beamA.set(x0, X, [d0 * hy + 0.004, d0 * hz + 0.004], [L * hy, L * hz], I * 0.7 + led * 0.2);
       this.beamB.set(0, 1, [1, 1], [1, 1], 0);
       this.spotSize = [L * hy, L * hz];
     }
